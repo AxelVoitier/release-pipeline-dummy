@@ -3,4 +3,4 @@ import release_pipeline_dummy
 
 
 def test_version() -> None:
-    assert release_pipeline_dummy.__version__
+    assert not release_pipeline_dummy.__version__, "Deliberate campaign installed-wheel failure"
