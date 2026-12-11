@@ -5,7 +5,7 @@ requires-python = "==3.14.*"
 
 [dependency-groups]
 verify = ["pypi-attestations==0.0.32"]
-sbom = ["cyclonedx-bom==9.0.1"]
+sbom = ["cyclonedx-bom==9.0.2"]
 
 [tool.uv]
 exclude-newer = "7 days"
