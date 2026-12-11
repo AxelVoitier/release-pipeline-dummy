@@ -1,0 +1,93 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+# If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+name: Release tool preflight
+
+on:
+  workflow_call:
+
+permissions: {}
+
+env:
+  UV_NO_CONFIG: "1"
+  UV_PYTHON_PREFERENCE: only-managed
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows
+      # Read only literal pins from the workflows that will use these tools.
+      # No package files or checkout scripts are executed.
+      - name: Read effective release pins
+        id: pins
+        shell: bash
+        run: |
+          python3 -I - <<'PYTHON'
+          import os
+          import re
+          from pathlib import Path
+
+          def pins(name):
+              text = Path(f".github/workflows/{name}.yml").read_text()
+              block = re.search(r"(?m)^env:\n((?:[ \t].*\n|\n)*)", text)
+              if block is None:
+                  raise SystemExit(f"::error::{name}.yml has no workflow env pins")
+              return dict(re.findall(r'^  ([A-Z_]+): "([^"\n]+)"(?: *#.*)?$', block[1], re.M))
+
+          build, release = pins("build"), pins("release")
+          shared = ("PYTHON_VERSION", "UV_VERSION")
+          for key in shared:
+              if not build.get(key) or build[key] != release.get(key):
+                  raise SystemExit(f"::error::Keep {key} identical in build.yml and release.yml")
+          values = {key: build[key] for key in shared}
+          for destination in ("GITHUB_ENV", "GITHUB_OUTPUT"):
+              with open(os.environ[destination], "a") as output:
+                  for key, value in values.items():
+                      print(f"{key}={value}", file=output)
+          PYTHON
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ steps.pins.outputs.UV_VERSION }}
+          enable-cache: false
+      # Proves: tools use only the committed data at this workflow revision, without package code.
+      - name: Read locked release-tool inputs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/release-tools/pyproject.toml
+            /.github/release-tools/uv.lock
+          path: release-tool-inputs
+      # Proves: manifest and lock agree and both tools launch from wheels on the pinned Python.
+      - name: Resolve and launch release tools
+        shell: bash
+        run: |
+          fail() {
+            echo "::error::Release-tool preflight failed: PYTHON_VERSION=$PYTHON_VERSION. Review the release-tool manifest and uv.lock together, and check the locked wheel-only sync error above."
+            exit 1
+          }
+          trap fail ERR
+          uv python install "$PYTHON_VERSION"
+          # Copy only declarative inputs into a project isolated from the package checkout.
+          tool_project=$(mktemp -d "$RUNNER_TEMP/release-tools.XXXXXX")
+          cp release-tool-inputs/.github/release-tools/{pyproject.toml,uv.lock} "$tool_project/"
+          # An explicit config file prevents user/system/project configuration discovery.
+          python3 -I - "$tool_project" <<'PYTHON'
+          import json, pathlib, sys, tomllib
+          project = pathlib.Path(sys.argv[1])
+          settings = tomllib.loads((project / "pyproject.toml").read_text())["tool"]["uv"]
+          (project / "uv.toml").write_text("exclude-newer = " + json.dumps(settings["exclude-newer"]) + "\n")
+          PYTHON
+          UV_NO_CONFIG=0 UV_PROJECT_ENVIRONMENT="$tool_project/venv" \
+            uv sync --directory "$tool_project" --config-file "$tool_project/uv.toml" --locked --no-build --no-install-project \
+              --no-default-groups --all-groups --python "$PYTHON_VERSION"
+          "$tool_project/venv/bin/cyclonedx-py" --help
+          "$tool_project/venv/bin/pypi-attestations" --help
